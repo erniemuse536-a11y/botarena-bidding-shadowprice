@@ -1,112 +1,120 @@
-// ShadowPrice — deterministic BotArena bidding strategy (entrypoint).
+// ShadowPrice bidding for the BotArena sealed-bid delivery duel.
 //
-// How it chooses a bid (the short note the brief asks for):
-//   * Each moment gives order number, size, price ceiling, capacity left
-//     and seat. Cost is 3 points per capacity unit. A valid bid is a whole
-//     number above cost, at most the ceiling, with enough capacity left;
-//     where no valid bid exists the answer is `pass`.
-//   * Capacity is the scarce resource: 30 orders want roughly 90 units but
-//     both bots hold 48 between them, so each unit carries a shadow price
-//     that rises while capacity is tight relative to the orders left and
-//     falls to zero near the end of the duel (use it or lose it). Capacity
-//     is only spent when the margin per unit beats that price, which keeps
-//     units in reserve for richer orders; poor orders are skipped while
-//     capacity is scarce, and taken cheaply once it is plentiful.
-//   * The bid shades down from the ceiling by order richness (ceiling per
-//     unit): rich orders are contested harder, poor orders only taken
-//     cheaply. Seat 2, which loses ties to seat 1's priority, bids one
-//     point lower than seat 1 would on the same moment.
-//   * The decision is a pure function of the moment: no randomness and no
-//     clock anywhere, so the same input file always produces the same
-//     answer file, byte for byte.
-//
-// The fuller opponent-modelling version of this strategy, with its local
-// duel harness and exhaustive tests, lives in strategy.mjs beside this
-// file; this entrypoint applies the same shadow-price and shading rules
-// to the single moments the arena shows, which carry no opponent history.
-import { readdirSync, readFileSync, writeFileSync } from "node:fs";
+// How a bid is chosen (deterministic: no randomness, no clock):
+//   * Capacity carries a shadow price lambda (points per unit). Lambda is
+//     high while the remaining capacity is small compared with the orders
+//     still to come, and it falls to zero on the last order of the duel,
+//     when unused capacity would otherwise be wasted.
+//   * An order is skipped when its best possible margin per unit (ceiling
+//     per unit minus the 3-point unit cost) does not beat a fraction of
+//     lambda: poor orders are not worth scarce capacity that richer orders
+//     later in the duel could use.
+//   * Otherwise the bid keeps only part of the margin between cost and
+//     ceiling. Richer orders (higher ceiling per unit) are shaded further
+//     below their ceiling, because there is room to undercut a rival and
+//     still profit; scarce capacity shades less (win only at a good price),
+//     and late in the duel the bid drops to convert leftover capacity.
+//   * Seat 2 loses ties to seat 1, so it bids one point lower whenever that
+//     lower bid is still valid. No valid bid (capacity short, or ceiling at
+//     or below cost) always means pass.
 
-const COST_PER_UNIT = 3;
+import { readdirSync, readFileSync, writeFileSync, mkdirSync } from "node:fs";
+import { join } from "node:path";
+
+const UNIT_COST = 3;
 const ORDERS_PER_DUEL = 30;
 
-// Tunable constants, swept against the local harness in simulate.mjs.
-const TUNING = {
-  shadowBase: 0.4, // margin/unit asked when capacity is plentiful
-  shadowSpan: 2.2, // extra margin/unit asked when capacity is very tight
-  shadowMidpoint: 1.6, // scarcity ratio where the ramp is half-way up
-  skipFraction: 0.55, // skip orders whose best margin is under this x shadow
-  shadeIntercept: 0.85, // shade: cost + (ceiling - cost) * shade
-  shadeSlope: 0.055, // richer orders are shaded harder (lower shade)
-  shadeMin: 0.18,
-  shadeMax: 0.72,
-};
-
-// Shadow price of one capacity unit: high while the orders left want far
-// more units than remain, fading to zero on the last orders.
-function shadowPrice(capacityLeft, ordersLeft) {
-  if (ordersLeft <= 3) return 0;
-  const expectedDemand = ordersLeft * 3; // average order size is 3 units
-  const scarcity = expectedDemand / Math.max(1, capacityLeft);
-  const ramp =
-    TUNING.shadowBase +
-    TUNING.shadowSpan / (1 + Math.exp(-(scarcity - TUNING.shadowMidpoint)));
-  const endFade = Math.min(1, (ordersLeft - 3) / 6);
-  return ramp * endFade;
+function clamp(value, low, high) {
+  if (value < low) return low;
+  if (value > high) return high;
+  return value;
 }
 
-// Decide one moment: a valid bid (whole number) or null to pass.
-function decideBid(order, size, ceiling, capacityLeft, seat) {
-  const cost = COST_PER_UNIT * size;
-  const lowestValid = cost + 1;
-  if (size <= 0 || capacityLeft < size || ceiling < lowestValid) return null;
+// Shadow price of one capacity unit, in points, for the current state.
+// remainingOrders counts the current order. Expected demand ahead is a
+// little over two units per remaining order for this bot (orders average
+// three units and the rival takes a share), so capacity below that level
+// is scarce. The final factor drives lambda to exactly zero on order 30.
+function shadowPrice(capacity, remainingOrders) {
+  const expectedDemand = 2.2 * remainingOrders;
+  const scarcity = clamp(1 - capacity / expectedDemand, 0, 1);
+  const timeLeft = (remainingOrders - 1) / (ORDERS_PER_DUEL - 1);
+  return 7 * scarcity * timeLeft;
+}
 
-  const ordersLeft = Math.max(1, ORDERS_PER_DUEL - order + 1);
-  const shadow = shadowPrice(capacityLeft, ordersLeft);
-  const bestMarginPerUnit = (ceiling - cost) / size;
-
-  // Keep scarce capacity for richer orders still to come.
-  if (ordersLeft > 3 && bestMarginPerUnit < shadow * TUNING.skipFraction) {
-    return null;
+function decide(order, size, ceiling, capacity, seat) {
+  const cost = UNIT_COST * size;
+  const floor = cost + 1; // lowest valid bid: strictly above cost
+  if (capacity < size || ceiling < floor) {
+    return "pass";
   }
 
-  // Shade down from the ceiling by richness, but never below the margin
-  // floor the shadow price asks for.
-  const richness = ceiling / size;
-  const shade = Math.min(
-    TUNING.shadeMax,
-    Math.max(TUNING.shadeMin, TUNING.shadeIntercept - richness * TUNING.shadeSlope),
+  const remainingOrders = clamp(ORDERS_PER_DUEL - order + 1, 1, ORDERS_PER_DUEL);
+  const lambda = shadowPrice(capacity, remainingOrders);
+
+  const ceilingPerUnit = ceiling / size;
+  const marginPerUnit = ceilingPerUnit - UNIT_COST;
+
+  // Skip poor orders while capacity is scarce: if even bidding the full
+  // ceiling earns less per unit than the shadow value of the capacity,
+  // keep the units for later, richer orders.
+  if (marginPerUnit <= 0.6 * lambda) {
+    return "pass";
+  }
+
+  // Fraction of the available margin to keep in the bid. Richer orders
+  // shade further below the ceiling; a high shadow price keeps the bid
+  // up (only win when well paid); as the duel runs out the bid eases down
+  // so leftover capacity still turns into deliveries.
+  const progress = (order - 1) / (ORDERS_PER_DUEL - 1);
+  const keep = clamp(
+    0.85 - 0.03 * ceilingPerUnit + 0.02 * lambda - 0.12 * progress,
+    0.28,
+    0.78,
   );
-  const shaded = Math.round(cost + (ceiling - cost) * shade);
-  const floor = Math.ceil(cost + shadow * size);
-  let bid = Math.max(lowestValid, floor, Math.min(ceiling, shaded));
 
-  // Seat 2 loses ties, so it undercuts its own seat-1 bid by one point
-  // where that stays valid.
-  if (seat === 2 && bid > lowestValid) bid -= 1;
+  let bid = Math.round(cost + size * marginPerUnit * keep);
+  bid = clamp(bid, floor, ceiling);
 
-  return Math.min(ceiling, Math.max(lowestValid, bid));
-}
-
-function main() {
-  const inputDir = process.env.MAKEFUN_INPUT_DIR || "/input";
-  const outputDir = process.env.MAKEFUN_OUTPUT_DIR || "/output";
-  const files = readdirSync(inputDir).filter((name) => name.endsWith(".in"));
-  for (const file of files) {
-    const text = readFileSync(`${inputDir}/${file}`, "utf8");
-    const lines = text.split(/\r?\n/).filter((line) => line.trim() !== "");
-    const count = Number.parseInt(lines[0], 10);
-    const answers = [];
-    for (let i = 0; i < count; i++) {
-      const [order, size, ceiling, capacity, seat] = lines[i + 1]
-        .trim()
-        .split(/\s+/)
-        .map((part) => Number.parseInt(part, 10));
-      const bid = decideBid(order, size, ceiling, capacity, seat);
-      answers.push(bid === null ? "pass" : String(bid));
-    }
-    const outName = file.replace(/\.in$/, ".out");
-    writeFileSync(`${outputDir}/${outName}`, answers.join("\n") + "\n");
+  // Seat 2 loses ties, so undercut by one point when that stays valid.
+  if (seat === 2 && bid - 1 >= floor) {
+    bid -= 1;
   }
+  return String(bid);
 }
 
-main();
+function solve(text) {
+  const numbers = text
+    .split(/\s+/)
+    .filter((token) => token.length > 0)
+    .map((token) => Number.parseInt(token, 10));
+  const n = numbers.length > 0 ? numbers[0] : 0;
+  const lines = [];
+  for (let i = 0; i < n; i += 1) {
+    const base = 1 + i * 5;
+    const order = numbers[base];
+    const size = numbers[base + 1];
+    const ceiling = numbers[base + 2];
+    const capacity = numbers[base + 3];
+    const seat = numbers[base + 4];
+    if ([order, size, ceiling, capacity, seat].some((v) => !Number.isFinite(v))) {
+      lines.push("pass");
+    } else {
+      lines.push(decide(order, size, ceiling, capacity, seat));
+    }
+  }
+  return lines.length > 0 ? lines.join("\n") + "\n" : "";
+}
+
+const inputDir = process.env.MAKEFUN_INPUT_DIR || "/input";
+const outputDir = process.env.MAKEFUN_OUTPUT_DIR || "/output";
+
+mkdirSync(outputDir, { recursive: true });
+const inputs = readdirSync(inputDir)
+  .filter((name) => name.endsWith(".in"))
+  .sort();
+for (const name of inputs) {
+  const text = readFileSync(join(inputDir, name), "utf8");
+  const outputName = name.slice(0, -".in".length) + ".out";
+  writeFileSync(join(outputDir, outputName), solve(text));
+}
