@@ -1,1 +1,1 @@
-{"description":"Deterministic BotArena sealed-bid delivery duel bidding strategy","license":"MIT","main":"strategy.mjs","name":"botarena-bidding-shadowprice","scripts":{"simulate":"node simulate.mjs","test":"node test.mjs"},"type":"module","version":"1.0.0"}
+{"description":"Deterministic BotArena sealed-bid delivery duel bidding strategy","license":"MIT","main":"main.ts","name":"botarena-bidding-shadowprice","scripts":{"simulate":"node simulate.mjs","test":"node test.mjs"},"type":"module","version":"1.0.0"}
